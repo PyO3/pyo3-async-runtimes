@@ -16,7 +16,10 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     task::{Context, Poll},
 };
 
@@ -334,18 +337,58 @@ fn cancelled(future: &Bound<PyAny>) -> PyResult<bool> {
         .is_truthy()
 }
 
-#[pyclass]
-struct CheckedCompletor;
+// A thread-safe wakeup can run the callback before the dispatching
+// thread has returned from Python (e.g. while socket.send releases the
+// GIL). The final awaiter could then start interpreter shutdown.
+struct Dispatch(Arc<AtomicBool>);
+
+impl Drop for Dispatch {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn dispatch(f: impl FnOnce(Python<'_>, CheckedCompletor)) {
+    let guard = Dispatch(Arc::new(AtomicBool::new(false)));
+    let callback = CheckedCompletor {
+        returned: guard.0.clone(),
+    };
+    Python::attach(move |py| f(py, callback));
+}
+
+#[pyclass(frozen)]
+struct CheckedCompletor {
+    returned: Arc<AtomicBool>,
+}
 
 #[pymethods]
 impl CheckedCompletor {
     fn __call__(
-        &self,
+        slf: &Bound<Self>,
         future: &Bound<PyAny>,
         complete: &Bound<PyAny>,
         value: &Bound<PyAny>,
     ) -> PyResult<()> {
+        // A worker may need the GIL to return from the wakeup. Give it
+        // one opportunity to run, without waiting for it or assuming that
+        // yielding is sufficient for correctness.
+        if !slf.get().returned.load(Ordering::Acquire) {
+            future.py().detach(std::thread::yield_now);
+        }
+
         if cancelled(future)? {
+            return Ok(());
+        }
+
+        // Retry on the next turn if dispatch is still in progress.
+        if !slf.get().returned.load(Ordering::Acquire) {
+            let py = future.py();
+            future
+                .call_method0(pyo3::intern!(py, "get_loop"))?
+                .call_method1(
+                    pyo3::intern!(py, "call_soon"),
+                    (slf, future, complete, value),
+                )?;
             return Ok(());
         }
 
@@ -356,6 +399,7 @@ impl CheckedCompletor {
 }
 
 fn set_result(
+    callback: CheckedCompletor,
     event_loop: &Bound<PyAny>,
     future: &Bound<PyAny>,
     result: PyResult<Py<PyAny>>,
@@ -373,7 +417,7 @@ fn set_result(
             err.into_bound_py_any(py)?,
         ),
     };
-    call_soon_threadsafe(event_loop, &none, (CheckedCompletor, future, complete, val))?;
+    call_soon_threadsafe(event_loop, &none, (callback, future, complete, val))?;
 
     Ok(())
 }
@@ -641,7 +685,7 @@ where
             // We should not hold GIL inside async-std/tokio event loop,
             // because a blocked task may prevent other tasks from progressing.
             R::spawn_blocking(|| {
-                Python::attach(move |py| {
+                dispatch(move |py, callback| {
                     if cancelled(future_tx1.bind(py))
                         .map_err(dump_err(py))
                         .unwrap_or(false)
@@ -650,6 +694,7 @@ where
                     }
 
                     let _ = set_result(
+                        callback,
                         &locals2.event_loop(py),
                         future_tx1.bind(py),
                         result.and_then(|val| val.into_py_any(py)),
@@ -662,7 +707,7 @@ where
         {
             if e.is_panic() {
                 R::spawn_blocking(|| {
-                    Python::attach(move |py| {
+                    dispatch(move |py, callback| {
                         if cancelled(future_tx2.bind(py))
                             .map_err(dump_err(py))
                             .unwrap_or(false)
@@ -675,6 +720,7 @@ where
                             get_panic_message(&e.into_panic())
                         );
                         let _ = set_result(
+                            callback,
                             locals.0.event_loop.bind(py),
                             future_tx2.bind(py),
                             Err(RustPanic::new_err(panic_message)),
@@ -1057,7 +1103,7 @@ where
             )
             .await;
 
-            Python::attach(move |py| {
+            dispatch(move |py, callback| {
                 if cancelled(future_tx1.bind(py))
                     .map_err(dump_err(py))
                     .unwrap_or(false)
@@ -1066,6 +1112,7 @@ where
                 }
 
                 let _ = set_result(
+                    callback,
                     locals2.0.event_loop.bind(py),
                     future_tx1.bind(py),
                     result.and_then(|val| val.into_py_any(py)),
@@ -1076,7 +1123,7 @@ where
         .await
         {
             if e.is_panic() {
-                Python::attach(move |py| {
+                dispatch(move |py, callback| {
                     if cancelled(future_tx2.bind(py))
                         .map_err(dump_err(py))
                         .unwrap_or(false)
@@ -1089,6 +1136,7 @@ where
                         get_panic_message(&e.into_panic())
                     );
                     let _ = set_result(
+                        callback,
                         locals.0.event_loop.bind(py),
                         future_tx2.bind(py),
                         Err(RustPanic::new_err(panic_message)),

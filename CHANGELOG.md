@@ -13,6 +13,7 @@ To see unreleased changes, please see the CHANGELOG on the main branch.
 ## [Unreleased]
 
 - Replace `once_cell` with `std::sync::LazyLock`. [#96](https://github.com/PyO3/pyo3-async-runtimes/pull/96)
+- Defer asyncio future completion until the dispatching worker returns from Python to avoid a shutdown race. [#93](https://github.com/PyO3/pyo3-async-runtimes/issues/93)
 
 ## [0.30.0] - 2026-10-15
 
